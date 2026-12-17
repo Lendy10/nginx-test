@@ -1,0 +1,124 @@
+# Kubero auto-deploy poller (keeps Kubero private).
+#
+# Every minute: find the newest main-<sha> tag of the image on Docker Hub; if the
+# Kubero app runs a different tag, ask Kubero's own API to deploy it
+# (PUT /api/deployments/<pipeline>/<phase>/<app>/<tag>). Kubero does the rollout.
+#
+# Needs secret "kubero-autodeploy" with key "token" = a Kubero API token:
+#   kubectl -n odoo-sawit-terbang-test create secret generic kubero-autodeploy --from-literal=token=<TOKEN>
+# Without it the job logs a notice and does nothing.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubero-autodeploy
+  namespace: odoo-sawit-terbang-test
+data:
+  IMAGE_NAMESPACE: lendyph
+  IMAGE_NAME: nginx-test
+  TAG_PATTERN: '^main-[0-9a-f]{7}$'
+  KUBERO_API: http://kubero.kubero.svc:2000
+  KUBERO_PIPELINE: odoo-sawit-terbang
+  KUBERO_PHASE: test
+  KUBERO_APP: odoo-sawit-terbang-test
+  autodeploy.py: |
+    import json, os, re, sys, urllib.request, urllib.error
+
+    E = os.environ
+    token = E.get("KUBERO_TOKEN", "").strip()
+    if not token:
+        print("kubero-autodeploy: secret kubero-autodeploy/token not set, skipping")
+        sys.exit(0)
+
+    def req(url, method="GET", auth=False):
+        r = urllib.request.Request(url, method=method)
+        if auth:
+            r.add_header("Authorization", "Bearer " + token)
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            body = resp.read()
+            return json.loads(body) if body.strip() else None
+
+    image = "docker.io/%s/%s" % (E["IMAGE_NAMESPACE"], E["IMAGE_NAME"])
+    hub = ("https://hub.docker.com/v2/namespaces/%s/repositories/%s/tags"
+           "?page_size=50&ordering=last_updated" % (E["IMAGE_NAMESPACE"], E["IMAGE_NAME"]))
+    pat = re.compile(E["TAG_PATTERN"])
+    tags = [t for t in req(hub).get("results", []) if pat.match(t["name"])]
+    if not tags:
+        print("no tag matching %s on %s yet" % (E["TAG_PATTERN"], image))
+        sys.exit(0)
+    newest = max(tags, key=lambda t: t["last_updated"])["name"]
+
+    base = "%s/api" % E["KUBERO_API"].rstrip("/")
+    path = "%s/%s/%s" % (E["KUBERO_PIPELINE"], E["KUBERO_PHASE"], E["KUBERO_APP"])
+    app = req("%s/apps/%s" % (base, path), auth=True)
+    spec = (app or {}).get("spec", {})
+    img = spec.get("image", {})
+    if spec.get("deploymentstrategy") != "docker" or img.get("repository") != image:
+        print("app %s is not set to deploy image %s (strategy=%s, repository=%s); not touching it"
+              % (E["KUBERO_APP"], image, spec.get("deploymentstrategy"), img.get("repository")))
+        sys.exit(0)
+    current = img.get("tag")
+    if current == newest:
+        print("up to date: %s:%s" % (image, current))
+        sys.exit(0)
+    print("deploying %s:%s (was %s)" % (image, newest, current))
+    req("%s/deployments/%s/%s" % (base, path, newest), method="PUT", auth=True)
+    print("kubero accepted deploy of %s" % newest)
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kubero-autodeploy
+  namespace: odoo-sawit-terbang-test
+spec:
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 50
+      ttlSecondsAfterFinished: 600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: kubero-autodeploy
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: autodeploy
+              image: docker.io/library/python:3.12-alpine
+              command: ["python3", "/scripts/autodeploy.py"]
+              envFrom:
+                - configMapRef:
+                    name: kubero-autodeploy
+              env:
+                - name: KUBERO_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: kubero-autodeploy
+                      key: token
+                      optional: true
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { cpu: 200m, memory: 64Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+          volumes:
+            - name: scripts
+              configMap:
+                name: kubero-autodeploy
+                items:
+                  - key: autodeploy.py
+                    path: autodeploy.py
